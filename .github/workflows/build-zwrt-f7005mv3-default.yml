@@ -1,0 +1,161 @@
+name: Build ZWRT F7005MV3 (default)
+
+# Builds fxfall/ZWRT (branch: next) for the ZTE ZXHN F7005MV3 with the
+# upstream default configuration only. The three target-selection lines are
+# written inline below; no seed config, extra packages, or extra feeds.
+#
+# Usage: put this single file at .github/workflows/ in your own repository,
+# then run it from the Actions tab (Run workflow).
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Also publish the firmware as a GitHub Release"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-zwrt-f7005mv3-default
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: https://github.com/fxfall/ZWRT.git
+  UPSTREAM_BRANCH: next
+  TZ: Asia/Hong_Kong
+
+jobs:
+  build:
+    name: Build firmware (default config)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+
+    steps:
+      - name: Check out build configuration
+        uses: actions/checkout@v4
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - name: Install build dependencies
+        # Dependency list from the ZWRT README.
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Clone ZWRT upstream (next)
+        run: |
+          git clone --depth 1 --branch "$UPSTREAM_BRANCH" "$UPSTREAM_REPO" openwrt
+          cd openwrt
+          echo "UPSTREAM_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log -1 --oneline
+
+      - name: Cache download directory
+        uses: actions/cache@v4
+        with:
+          path: openwrt/dl
+          key: zwrt-dl-default-${{ hashFiles('.github/workflows/build-zwrt-f7005mv3-default.yml') }}
+          restore-keys: |
+            zwrt-dl-
+
+      - name: Update and install feeds (upstream default)
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Select F7005MV3 target (upstream defaults)
+        run: |
+          cat > openwrt/.config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005mv3=y
+          EOF
+          cd openwrt
+          make defconfig
+          grep -E '^CONFIG_TARGET.*=y' .config
+
+      - name: Verify upstream default packages for F7005MV3
+        # README "默认随机型自动选装": these must be auto-selected for
+        # F7005MV3; fail fast if upstream changes drop any of them.
+        working-directory: openwrt
+        run: |
+          missing=0
+          for pkg in kmod-zte-npu kmod-zte-fnoffload kmod-npu-tun \
+                     kmod-zte-direct-ge kmod-zte-npu-pon \
+                     zte-core zte-client-limits zte-wan-ports zx-sec-ctl \
+                     libopenssl-devcrypto kmod-tls \
+                     npu-qos sqm-npu-policy luci-app-zte-sqm \
+                     zte-pon-tools luci-app-zte-pon \
+                     luci-base luci-mod-admin-full luci-app-firewall \
+                     luci-theme-design luci-theme-bootstrap \
+                     luci-app-cpufreq autocore firewall4; do
+            if ! grep -q "^CONFIG_PACKAGE_${pkg}=y" .config; then
+              echo "MISSING default package: $pkg"
+              missing=1
+            fi
+          done
+          grep -q '^CONFIG_TARGET_ROOTFS_INITRAMFS=y' .config || { echo "MISSING initramfs image"; missing=1; }
+          [ "$missing" -eq 0 ] && echo "All F7005MV3 default packages present."
+          exit $missing
+
+      - name: Download sources
+        working-directory: openwrt
+        run: make download -j$(nproc)
+
+      - name: Compile firmware
+        working-directory: openwrt
+        run: |
+          make -j$(nproc) || make -j1 V=s
+
+      - name: List firmware artifacts
+        if: always()
+        run: |
+          out=openwrt/bin/targets/zte/zx279133
+          ls -lh "$out" || true
+          if ls "$out"/*sysupgrade* >/dev/null 2>&1; then
+            (cd "$out" && sha256sum *sysupgrade* *initramfs* *.manifest 2>/dev/null | tee sha256sums.txt) || true
+          fi
+
+      - name: Upload firmware artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-f7005mv3-default-${{ github.run_number }}
+          path: |
+            openwrt/bin/targets/zte/zx279133/*sysupgrade*
+            openwrt/bin/targets/zte/zx279133/*initramfs*
+            openwrt/bin/targets/zte/zx279133/*.manifest
+            openwrt/bin/targets/zte/zx279133/sha256sums.txt
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          out=openwrt/bin/targets/zte/zx279133
+          tag="zwrt-f7005mv3-default-$(date +%Y%m%d-%H%M)"
+          gh release create "$tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "ZWRT F7005MV3 default $tag" \
+            --notes "Built from fxfall/ZWRT next @ ${UPSTREAM_COMMIT} with the upstream default configuration (no extra packages). First-time flashing needs 3.3V TTL + TFTP and an initramfs image; verify the nameplate hardware version is V3.0 before flashing." \
+            "$out"/*sysupgrade* \
+            "$out"/*.manifest \
+            "$out/sha256sums.txt"
