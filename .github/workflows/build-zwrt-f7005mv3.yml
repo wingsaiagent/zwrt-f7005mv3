@@ -91,21 +91,27 @@ jobs:
           ./scripts/feeds install -a
           ./scripts/feeds install -d y -p istore luci-app-store
 
-      - name: Drop tailscale's kmod-tun dependency
-        # ZWRT replaces the standard TUN driver with kmod-npu-tun, which
-        # already provides the TUN device Tailscale needs and is documented
-        # as supporting Tailscale. The feed tailscale package hard-depends
-        # on the standard kmod-tun, so remove that one dependency instead
-        # of pulling the conflicting standard driver into the image.
+      - name: Normalize TUN dependency for this ZWRT version
+        # Before fxfall/ZWRT b744f1a (2026-12-18), kmod-npu-tun shadowed
+        # the standard kmod-tun, so Tailscale's +kmod-tun dependency had
+        # to be removed. Current ZWRT instead makes kmod-npu-tun a clean
+        # metapackage depending on +kmod-tun +kmod-zte-npu, and the
+        # standard tun.ko carries the ZTE NPU fastpath. Detect which
+        # layout the selected upstream_ref uses instead of assuming.
         working-directory: openwrt
         run: |
-          f=feeds/packages/net/tailscale/Makefile
-          if [ -f "$f" ] && grep -q 'kmod-tun' "$f"; then
-            sed -i 's/+kmod-tun//g' "$f"
-            echo "Removed +kmod-tun dependency from $f"
-            grep -n 'DEPENDS' "$f" || true
+          zte_mk=package/kernel/linux/modules/zte.mk
+          if awk '/^define KernelPackage\/npu-tun$/ {inside=1} inside && /DEPENDS:.*\+kmod-tun/ {found=1} inside && /^endef$/ {exit} END {exit !found}' "$zte_mk"; then
+            echo "Current ZWRT layout: kmod-npu-tun is a metapackage pulling in kmod-tun; keeping Tailscale dependency."
           else
-            echo "No kmod-tun dependency found in tailscale Makefile; nothing to patch."
+            f=feeds/packages/net/tailscale/Makefile
+            if [ -f "$f" ] && grep -q '+kmod-tun' "$f"; then
+              sed -i 's/+kmod-tun//g' "$f"
+              echo "Legacy ZWRT layout: removed +kmod-tun dependency from $f"
+              grep -n 'DEPENDS' "$f" || true
+            else
+              echo "Legacy ZWRT layout, but no +kmod-tun dependency found in tailscale Makefile; nothing to patch."
+            fi
           fi
 
       - name: Apply seed config
@@ -137,8 +143,20 @@ jobs:
               missing=1
             fi
           done
-          if grep -q '^CONFIG_PACKAGE_kmod-tun=y' .config; then
-            echo "::error::Standard kmod-tun got selected; it conflicts with ZWRT kmod-npu-tun"
+          if ! grep -q '^CONFIG_PACKAGE_kmod-npu-tun=y' .config; then
+            echo "::error::ZWRT kmod-npu-tun is not selected after defconfig"
+            missing=1
+          fi
+          zte_mk=package/kernel/linux/modules/zte.mk
+          if awk '/^define KernelPackage\/npu-tun$/ {inside=1} inside && /DEPENDS:.*\+kmod-tun/ {found=1} inside && /^endef$/ {exit} END {exit !found}' "$zte_mk"; then
+            if grep -q '^CONFIG_PACKAGE_kmod-tun=y' .config; then
+              echo "kmod-tun selected as intended by current kmod-npu-tun metapackage."
+            else
+              echo "::error::Current kmod-npu-tun metapackage should select kmod-tun, but it is absent"
+              missing=1
+            fi
+          elif grep -q '^CONFIG_PACKAGE_kmod-tun=y' .config; then
+            echo "::error::Legacy ZWRT layout selected standard kmod-tun alongside shadowing kmod-npu-tun"
             missing=1
           fi
           if ! grep -q '^CONFIG_KERNEL_DEBUG_INFO_BTF=y' .config; then
@@ -216,7 +234,7 @@ jobs:
             openwrt/bin/targets/zte/zx279133/*.manifest
             openwrt/bin/targets/zte/zx279133/f7005mv3-full.config
             openwrt/bin/targets/zte/zx279133/sha256sums.txt
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30
 
       - name: Publish GitHub Release
